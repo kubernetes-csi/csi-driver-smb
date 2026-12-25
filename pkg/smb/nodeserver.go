@@ -333,6 +333,18 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	return &csi.NodeStageVolumeResponse{}, nil
 }
 
+// cloneMountLifecycle is private to controller clone mounts. Public node RPCs
+// keep their existing behavior: late mounts remain staged for kubelet retries.
+// transferred is set synchronously before mountWithTimeout returns; cleanup and
+// finished run asynchronously, with the node lock held through cleanup.
+type cloneMountLifecycleKey struct{}
+
+type cloneMountLifecycle struct {
+	cleanup     func(target, volumeID string)
+	finished    func()
+	transferred bool
+}
+
 // mountWithTimeout runs Mount in a goroutine and waits for it to finish, the
 // gRPC context to be canceled, or the configured mount timeout to elapse. When
 // the mount is still running after the wait ends (timeout or ctx cancellation),
@@ -340,6 +352,8 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 // background goroutine releases the lock once the mount goroutine eventually
 // returns. This prevents kubelet retries from spawning additional mount
 // goroutines against the same target while a slow mount is still in flight.
+// Controller clones additionally clean up abandoned mounts before releasing
+// the node lock, then release their retained clone operation lock.
 //
 // Returned errors are already wrapped in gRPC status errors:
 //   - mount failure                            -> codes.Internal
@@ -356,12 +370,22 @@ func (d *Driver) mountWithTimeout(ctx context.Context, source, targetPath string
 	defer timer.Stop()
 
 	deferReleaseLock := func(reason string) {
+		lifecycle, _ := ctx.Value(cloneMountLifecycleKey{}).(*cloneMountLifecycle)
+		if lifecycle != nil {
+			lifecycle.transferred = true
+		}
 		go func() {
 			mountErr := <-mountDone
 			if mountErr != nil {
 				klog.Warningf("volume(%s) mount %q on %q failed after %s with %v", volumeID, source, targetPath, reason, mountErr)
 			}
+			if lifecycle != nil {
+				lifecycle.cleanup(targetPath, volumeID)
+			}
 			d.volumeLocks.Release(lockKey)
+			if lifecycle != nil {
+				lifecycle.finished()
+			}
 			klog.V(2).Infof("volume(%s) mount goroutine finished after %s, released lock", volumeID, reason)
 		}()
 	}
