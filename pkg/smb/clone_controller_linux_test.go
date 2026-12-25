@@ -20,9 +20,14 @@ package smb
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	mount "k8s.io/mount-utils"
 )
@@ -101,5 +106,197 @@ func TestCreateCloneConfinedController(t *testing.T) {
 			}
 			// Fake unmount cannot remove nonempty simulated mounts; TempDir owns them.
 		})
+	}
+}
+
+// The channel gates keep both a mount and its late cleanup in flight. synctest
+// provides a virtual timeout and a deterministic join of the cleanup goroutine;
+// no sleeps, lock polling, or real mount timeout are needed.
+type cloneLifecycleMounter struct {
+	*mount.FakeMounter
+	role           string
+	mountStarted   chan struct{}
+	mountRelease   chan struct{}
+	unmountStarted chan struct{}
+	unmountRelease chan struct{}
+	mountBlocked   bool
+	unmountBlocked bool
+	failUnmount    bool
+	mountError     error
+	targets        []string
+}
+
+func (m *cloneLifecycleMounter) MountSensitive(source, target, fstype string, options, secrets []string) error {
+	m.targets = append(m.targets, target)
+	if filepath.Base(target) == m.role && !m.mountBlocked {
+		m.mountBlocked = true
+		close(m.mountStarted)
+		<-m.mountRelease
+		if m.mountError != nil {
+			return m.mountError
+		}
+	}
+	return m.FakeMounter.MountSensitive(source, target, fstype, options, secrets)
+}
+
+func (m *cloneLifecycleMounter) Unmount(target string) error {
+	if filepath.Base(target) == m.role && !m.unmountBlocked {
+		m.unmountBlocked = true
+		close(m.unmountStarted)
+		<-m.unmountRelease
+	}
+	if m.failUnmount && filepath.Base(target) == m.role {
+		return fmt.Errorf("injected unmount failure")
+	}
+	// Simulate the empty remote destination disappearing when unmounted.
+	if err := os.Remove(filepath.Join(target, "dst")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return m.FakeMounter.Unmount(target)
+}
+
+func TestCloneMountLifecycle(t *testing.T) {
+	for _, role := range []string{"source", "destination"} {
+		for _, termination := range []string{"cancel", "timeout"} {
+			for _, failCleanup := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/cleanup-fails-%t", role, termination, failCleanup), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						d := NewFakeDriver()
+						d.workingMountDir = t.TempDir()
+						m := &cloneLifecycleMounter{
+							FakeMounter: mount.NewFakeMounter(nil), role: role,
+							mountStarted: make(chan struct{}), mountRelease: make(chan struct{}),
+							unmountStarted: make(chan struct{}), unmountRelease: make(chan struct{}),
+							failUnmount: failCleanup,
+						}
+						d.mounter = &mount.SafeFormatAndMount{Interface: m}
+						req := cloneRequest("//server/destination", "dst")
+						req.VolumeContentSource.GetVolume().VolumeId = "server/source##original"
+						ctx, cancel := context.WithCancel(context.Background())
+						defer cancel()
+						result := make(chan error, 1)
+						go func() {
+							_, err := d.CreateVolume(ctx, req)
+							result <- err
+						}()
+						<-m.mountStarted
+						if termination == "cancel" {
+							cancel()
+						}
+						if err := <-result; err == nil {
+							t.Fatal("expected interrupted mount")
+						}
+						synctest.Wait()
+						mountCount := len(m.targets)
+						target := m.targets[mountCount-1]
+						work := filepath.Dir(target)
+						// Changing the source must not bypass the retained operation lock.
+						req.VolumeContentSource.GetVolume().VolumeId = "server/changed##different-id"
+						assertBlocked := func() {
+							t.Helper()
+							if _, err := d.CreateVolume(context.Background(), req); status.Code(err) != codes.Aborted {
+								t.Fatalf("retry was not blocked: %v", err)
+							}
+							if len(m.targets) != mountCount {
+								t.Fatal("retry started another mount")
+							}
+						}
+						assertBlocked()
+						close(m.mountRelease)
+						<-m.unmountStarted
+						assertBlocked()
+						// Both the operation and node mount locks cover late cleanup.
+						key := filepath.Base(work) + "-" + role + "-" + target
+						if d.volumeLocks.TryAcquire(key) {
+							t.Fatal("node lock released before late unmount")
+						}
+						close(m.unmountRelease)
+						synctest.Wait()
+						if failCleanup {
+							if _, err := os.Stat(target); err != nil {
+								t.Fatalf("failed cleanup removed staging path: %v", err)
+							}
+							if _, err := d.CreateVolume(context.Background(), req); err == nil {
+								t.Fatal("retry reused mount despite failed cleanup")
+							}
+							if len(m.targets) != mountCount {
+								t.Fatal("retry mounted over failed cleanup")
+							}
+							m.failUnmount = false
+						} else if _, err := os.Stat(work); !os.IsNotExist(err) {
+							t.Fatalf("late cleanup left staging directory: %v", err)
+						}
+						response, err := d.CreateVolume(context.Background(), req)
+						if err != nil {
+							t.Fatalf("retry after cleanup: %v", err)
+						}
+						expected, err := newSMBVolume(req.Name, 0, req.Parameters, d.defaultOnDeletePolicy)
+						if err != nil || response.Volume.VolumeId != expected.id {
+							t.Fatalf("changed public volume identity: %v, %v", response.Volume, err)
+						}
+						if response.Volume.ContentSource.GetVolume().VolumeId != "server/changed##different-id" {
+							t.Fatal("changed public content source identity")
+						}
+						if m.targets[len(m.targets)-2] != filepath.Join(work, "source") || m.targets[len(m.targets)-1] != filepath.Join(work, "destination") {
+							t.Fatal("retry changed staging paths")
+						}
+						if _, err := os.Stat(work); !os.IsNotExist(err) {
+							t.Fatalf("successful clone left staging directory: %v", err)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestCloneMountFailureCleanup(t *testing.T) {
+	for _, role := range []string{"source", "destination"} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/late-%t", role, late), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					d := NewFakeDriver()
+					d.workingMountDir = t.TempDir()
+					m := &cloneLifecycleMounter{
+						FakeMounter: mount.NewFakeMounter(nil), role: role,
+						mountStarted: make(chan struct{}), mountRelease: make(chan struct{}),
+						unmountStarted: make(chan struct{}), unmountRelease: make(chan struct{}),
+						mountError: fmt.Errorf("injected mount failure"),
+					}
+					close(m.unmountRelease)
+					d.mounter = &mount.SafeFormatAndMount{Interface: m}
+					req := cloneRequest("//server/destination", "dst")
+					req.VolumeContentSource.GetVolume().VolumeId = "server/source##original"
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					result := make(chan error, 1)
+					go func() {
+						_, err := d.CreateVolume(ctx, req)
+						result <- err
+					}()
+					<-m.mountStarted
+					if late {
+						cancel()
+						if err := <-result; err == nil {
+							t.Fatal("expected canceled mount")
+						}
+					}
+					close(m.mountRelease)
+					if !late {
+						if err := <-result; err == nil {
+							t.Fatal("expected failed mount")
+						}
+					}
+					synctest.Wait()
+					entries, err := os.ReadDir(d.workingMountDir)
+					if err != nil || len(entries) != 0 {
+						t.Fatalf("failed mount left staging directories: %v, %v", entries, err)
+					}
+					if _, err := d.CreateVolume(context.Background(), req); err != nil {
+						t.Fatalf("retry after failed mount: %v", err)
+					}
+				})
+			})
+		}
 	}
 }
