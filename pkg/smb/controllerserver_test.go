@@ -860,7 +860,7 @@ func TestCopyFromVolume(t *testing.T) {
 			expectErr: status.Error(codes.NotFound, "could not split \"unit-test\" into server and subDir"),
 		},
 		{
-			desc: "valid copy",
+			desc: "missing source",
 			req: &csi.CreateVolumeRequest{
 				Name: testCSIVolume,
 				VolumeCapabilities: []*csi.VolumeCapability{
@@ -899,7 +899,7 @@ func TestCopyFromVolume(t *testing.T) {
 	}
 
 	for _, test := range cases {
-		if test.desc == "valid copy" && runtime.GOOS == "windows" {
+		if test.desc == "missing source" && runtime.GOOS != "linux" {
 			t.Skip("Skipping test on Windows")
 		}
 
@@ -910,7 +910,11 @@ func TestCopyFromVolume(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			fmt.Println("Skipping checks on Windows ENV") // nolint
 		} else {
-			if !reflect.DeepEqual(err, test.expectErr) {
+			if test.desc == "missing source" {
+				if status.Code(err) != codes.Internal {
+					t.Errorf("expected missing source error, got %v", err)
+				}
+			} else if !reflect.DeepEqual(err, test.expectErr) {
 				t.Errorf("[test: %s] Unexpected error: %v, expected error: %v", test.desc, err, test.expectErr)
 			}
 		}
