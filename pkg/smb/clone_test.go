@@ -21,11 +21,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	mount "k8s.io/mount-utils"
 )
 
 func cloneRequest(source, subdir string, flags ...string) *csi.CreateVolumeRequest {
@@ -138,5 +140,55 @@ func TestCloneCanceledBeforeMount(t *testing.T) {
 	}
 	if _, err := os.Stat(d.workingMountDir); !os.IsNotExist(err) {
 		t.Fatalf("created mount directory: %v", err)
+	}
+}
+
+func TestCloneMountOperations(t *testing.T) {
+	for _, operation := range []string{"bind", "rbind", "move", "remount", "shared", "rshared", "slave", "rslave", "private", "rprivate", "unbindable", "runbindable"} {
+		for _, form := range []string{operation, "vers=3.0, " + strings.ToUpper(operation) + " ", " " + operation + " =ignored"} {
+			t.Run(operation+"/"+form, func(t *testing.T) {
+				req := cloneRequest("//etc/ssl", "dst", form)
+				src := &smbVolume{source: "//etc/ssl", subDir: "src"}
+				dst := &smbVolume{source: "//etc/ssl", subDir: "dst"}
+				if err := validateCloneMounts(src, dst, req.VolumeCapabilities); err == nil {
+					t.Fatal("accepted unsafe mount operation")
+				}
+				if runtime.GOOS != "linux" {
+					return
+				}
+				// Both mounts use the request's first capability. Also check
+				// all other supplied capabilities rather than allowing a bypass.
+				for _, capabilityIndex := range []int{0, 1} {
+					req = cloneRequest("//etc/ssl", "dst", "vers=3.0")
+					unsafeCapability := cloneRequest("//etc/ssl", "dst", form).VolumeCapabilities[0]
+					if capabilityIndex == 0 {
+						req.VolumeCapabilities[0] = unsafeCapability
+					} else {
+						req.VolumeCapabilities = append(req.VolumeCapabilities, unsafeCapability)
+					}
+					req.VolumeContentSource.GetVolume().VolumeId = "etc/ssl#src#source-id"
+					assertCloneRejectedBeforeMount(t, req)
+				}
+			})
+		}
+	}
+}
+
+func assertCloneRejectedBeforeMount(t *testing.T, req *csi.CreateVolumeRequest) {
+	t.Helper()
+	d := NewFakeDriver()
+	d.workingMountDir = filepath.Join(t.TempDir(), "uncreated")
+	m := mount.NewFakeMounter(nil)
+	d.mounter = &mount.SafeFormatAndMount{Interface: m}
+	_, err := d.CreateVolume(context.Background(), req)
+	if status.Code(err) != codes.InvalidArgument {
+		// Do not print request values or mount errors: they may contain secrets.
+		t.Fatalf("expected InvalidArgument, got %s", status.Code(err))
+	}
+	if len(m.GetLog()) != 0 {
+		t.Fatal("rejected clone performed mount actions")
+	}
+	if _, err := os.Stat(d.workingMountDir); !os.IsNotExist(err) {
+		t.Fatal("rejected clone created its mount directory")
 	}
 }
