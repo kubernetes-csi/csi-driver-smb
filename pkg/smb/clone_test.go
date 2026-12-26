@@ -217,11 +217,11 @@ func cloneCredentialCases() []struct {
 		{"username LF", usernameField, "test\ndomain=other", false},
 		{"username CR", usernameField, "test\rdomain=other", false},
 		{"username NUL", usernameField, "test\x00other", false},
-		{"username equals", usernameField, "test=other", false},
+		{"username equals", usernameField, "test=other", true},
 		{"domain LF", domainField, "test\nother", false},
 		{"domain CR", domainField, "test\rother", false},
 		{"domain NUL", domainField, "test\x00other", false},
-		{"domain equals", domainField, "test=other", false},
+		{"domain equals", domainField, "test=other", true},
 		{"password LF", passwordField, "test,\nusername=other", false},
 		{"password CR", passwordField, "test,\rdomain=other", false},
 		{"password NUL", passwordField, "test\x00other", false},
@@ -261,5 +261,21 @@ func TestCreateCloneRejectsCredentialSeparators(t *testing.T) {
 				assertCloneRejectedBeforeMount(t, req)
 			}
 		})
+	}
+}
+
+func TestCloneMountOptionOverrides(t *testing.T) {
+	for _, key := range []string{"cred", "credentials", "prefixpath", "prepath", "unc", "target", "path"} {
+		for _, flag := range []string{key + "=other", "rw," + key + "=other", "vers=3.0, " + strings.ToUpper(key) + " =other"} {
+			t.Run(key+"/"+flag, func(t *testing.T) {
+				req := cloneRequest("//server/share", "dst", flag)
+				if err := validateCloneMounts(&smbVolume{source: "//server/share", subDir: "src"}, &smbVolume{source: "//server/share", subDir: "dst"}, req.VolumeCapabilities); err == nil {
+					t.Fatal("accepted mount option override")
+				}
+				if runtime.GOOS == "linux" {
+					assertCloneRejectedBeforeMount(t, req)
+				}
+			})
+		}
 	}
 }

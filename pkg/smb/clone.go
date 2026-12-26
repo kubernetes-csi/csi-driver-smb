@@ -46,9 +46,13 @@ func validateCloneMounts(src, dst *smbVolume, capabilities []*csi.VolumeCapabili
 					// must not replace the intended CIFS mount with a local mount
 					// or modify an existing mount or its propagation instead.
 					return fmt.Errorf("volume cloning does not support mount operation %s", key)
+				case "cred", "credentials":
+					// External files bypass request-secret validation; older CIFS
+					// helpers splice their username/domain into kernel options.
+					return fmt.Errorf("volume cloning does not support credential file overrides: use request secrets")
 				case "noserverino":
 					return fmt.Errorf("volume cloning does not support noserverino: client-generated inode numbers cannot reliably identify aliases")
-				case "prefixpath", "prepath", "unc":
+				case "prefixpath", "prepath", "unc", "target", "path":
 					return fmt.Errorf("volume cloning does not support %s: express the server/share-relative path in source instead", key)
 				}
 			}
@@ -84,7 +88,8 @@ func validateCloneSecrets(secrets map[string]string) error {
 			// These fields become comma-separated mount options. Username may
 			// also become a key=value line in a credentials file, depending on
 			// the password. Reject both formats' separators conservatively.
-			if strings.ContainsAny(value, ",=\r\n\x00") {
+			// Only the first '=' separates a key from its value.
+			if strings.ContainsAny(value, ",\r\n\x00") {
 				return fmt.Errorf("volume cloning does not support separators in %s", strings.ToLower(key))
 			}
 		case passwordField:
