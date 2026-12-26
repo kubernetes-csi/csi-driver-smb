@@ -31,6 +31,30 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestCloneIsCIFSMagic(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fsType int64
+		want   bool
+	}{
+		{"cifs-64-bit", unix.CIFS_SUPER_MAGIC, true},
+		{"cifs-signed-32-bit", int64(unix.CIFS_SUPER_MAGIC) - (1 << 32), true},
+		{"smb2-64-bit", unix.SMB2_SUPER_MAGIC, true},
+		{"smb2-signed-32-bit", int64(unix.SMB2_SUPER_MAGIC) - (1 << 32), true},
+		{"procfs", unix.PROC_SUPER_MAGIC, false},
+		{"nfs", unix.NFS_SUPER_MAGIC, false},
+		{"tmpfs", unix.TMPFS_MAGIC, false},
+		{"zero", 0, false},
+		{"negative-other", -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cloneIsCIFSMagic(tc.fsType); got != tc.want {
+				t.Fatalf("cloneIsCIFSMagic(%#x) = %t, want %t", tc.fsType, got, tc.want)
+			}
+		})
+	}
+}
+
 func cloneTestWrite(t *testing.T, path, data string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
