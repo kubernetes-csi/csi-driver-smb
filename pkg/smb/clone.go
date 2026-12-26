@@ -73,6 +73,32 @@ func validateCloneMounts(src, dst *smbVolume, capabilities []*csi.VolumeCapabili
 	return nil
 }
 
+// Both internal clone mounts use these request secrets. Validate the raw values
+// before NodeStageVolume trims or serializes them, and never include a secret
+// value in an error. This restriction is clone-only; ordinary node mounts keep
+// their existing credential handling (including Windows' separate arguments).
+func validateCloneSecrets(secrets map[string]string) error {
+	for key, value := range secrets {
+		switch strings.ToLower(key) {
+		case usernameField, domainField:
+			// These fields become comma-separated mount options. Username may
+			// also become a key=value line in a credentials file, depending on
+			// the password. Reject both formats' separators conservatively.
+			if strings.ContainsAny(value, ",=\r\n\x00") {
+				return fmt.Errorf("volume cloning does not support separators in %s", strings.ToLower(key))
+			}
+		case passwordField:
+			// The Linux helper safely writes commas, quotes, backticks and '='
+			// in passwords as values. Newlines can inject credential-file keys
+			// and NUL cannot be represented safely in either mount format.
+			if strings.ContainsAny(value, "\r\n\x00") {
+				return fmt.Errorf("volume cloning does not support separators in password")
+			}
+		}
+	}
+	return nil
+}
+
 func cloneUNCPath(source, subdir string, allowRoot bool) (string, string, string, error) {
 	// Backslash is an SMB separator but a literal Linux filename character.
 	// Reject ambiguity instead of letting the mount helper interpret it differently.
