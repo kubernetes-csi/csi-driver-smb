@@ -479,7 +479,15 @@ func cloneIsCIFS(fd int) (bool, error) {
 	if err := unix.Fstatfs(fd, &fs); err != nil {
 		return false, err
 	}
-	return fs.Type == unix.CIFS_SUPER_MAGIC || fs.Type == unix.SMB2_SUPER_MAGIC, nil
+	return cloneIsCIFSMagic(int64(fs.Type)), nil
+}
+
+func cloneIsCIFSMagic(fsType int64) bool {
+	// Statfs_t.Type is signed 32-bit on architectures such as ARM. These
+	// filesystem magic values have their high bit set, so compare the low
+	// 32 bits rather than overflowing int32 or comparing sign-extended values.
+	magic := uint32(fsType)
+	return magic == unix.CIFS_SUPER_MAGIC || magic == unix.SMB2_SUPER_MAGIC
 }
 
 // Linux before 5.8 rejects AT_EMPTY_PATH for utimensat. Regular-file and
