@@ -192,3 +192,74 @@ func assertCloneRejectedBeforeMount(t *testing.T, req *csi.CreateVolumeRequest) 
 		t.Fatal("rejected clone created its mount directory")
 	}
 }
+
+// Names deliberately describe the format, not the secret value.
+func cloneCredentialCases() []struct {
+	name, field, value string
+	valid              bool
+} {
+	return []struct {
+		name, field, value string
+		valid              bool
+	}{
+		{"username", usernameField, "test", true},
+		{"qualified username", usernameField, `DOMAIN\user`, true},
+		{"UPN username", usernameField, "user@realm", true},
+		{"domain", domainField, "EXAMPLE", true},
+		{"empty domain", domainField, "", true},
+		{"password", passwordField, "test", true},
+		{"password comma", passwordField, "test,with=commas", true},
+		{"password equals", passwordField, "test=with=equals", true},
+		{"password quotes", passwordField, "test\"with`quotes", true},
+		{"username mount option", usernameField, "test,noserverino", false},
+		{"domain mount option", domainField, "example,prefixpath=other", false},
+		{"uppercase secret key", "USERNAME", "test,bind", false},
+		{"username LF", usernameField, "test\ndomain=other", false},
+		{"username CR", usernameField, "test\rdomain=other", false},
+		{"username NUL", usernameField, "test\x00other", false},
+		{"username equals", usernameField, "test=other", false},
+		{"domain LF", domainField, "test\nother", false},
+		{"domain CR", domainField, "test\rother", false},
+		{"domain NUL", domainField, "test\x00other", false},
+		{"domain equals", domainField, "test=other", false},
+		{"password LF", passwordField, "test,\nusername=other", false},
+		{"password CR", passwordField, "test,\rdomain=other", false},
+		{"password NUL", passwordField, "test\x00other", false},
+		{"trailing separator", usernameField, "test\n", false},
+	}
+}
+
+func TestValidateCloneSecrets(t *testing.T) {
+	for _, tt := range cloneCredentialCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateCloneSecrets(map[string]string{tt.field: tt.value})
+			if (err == nil) != tt.valid {
+				t.Fatalf("credential validation success=%v, want %v", err == nil, tt.valid)
+			}
+			if err != nil && strings.Contains(err.Error(), tt.value) {
+				t.Fatal("credential validation leaked secret")
+			}
+		})
+	}
+}
+
+func TestCreateCloneRejectsCredentialSeparators(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux clone controller")
+	}
+	for _, tt := range cloneCredentialCases() {
+		if tt.valid {
+			continue
+		}
+		t.Run(tt.name, func(t *testing.T) {
+			// Exercise both inline options and the credentials-file path.
+			for _, password := range []string{"test", "test,comma"} {
+				req := cloneRequest("//server/share", "dst")
+				req.Secrets = map[string]string{usernameField: "test", passwordField: password, domainField: "EXAMPLE"}
+				delete(req.Secrets, strings.ToLower(tt.field))
+				req.Secrets[tt.field] = tt.value
+				assertCloneRejectedBeforeMount(t, req)
+			}
+		})
+	}
+}

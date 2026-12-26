@@ -300,3 +300,33 @@ func TestCloneMountFailureCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateCloneSupportedCredentials(t *testing.T) {
+	for _, tt := range cloneCredentialCases() {
+		if !tt.valid {
+			continue
+		}
+		t.Run(tt.name, func(t *testing.T) {
+			d := NewFakeDriver()
+			d.workingMountDir = t.TempDir()
+			m := &cloneControllerMounter{FakeMounter: mount.NewFakeMounter(nil)}
+			m.populate = func(target string) error {
+				if filepath.Base(target) == "source" {
+					cloneTestWrite(t, filepath.Join(target, "src", "file"), "payload")
+				}
+				return nil
+			}
+			d.mounter = &mount.SafeFormatAndMount{Interface: m}
+			req := cloneRequest("//server/share", "dst", "vers=3.0", "serverino")
+			req.Secrets[tt.field] = tt.value
+			_, err := d.CreateVolume(context.Background(), req)
+			if err != nil {
+				t.Fatalf("supported credentials failed with code %s", status.Code(err))
+			}
+			if len(m.targets) != 2 {
+				t.Fatal("expected both source and destination mounts")
+			}
+			cloneTestRead(t, filepath.Join(m.targets[1], "dst", "file"), "payload")
+		})
+	}
+}

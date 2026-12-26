@@ -377,6 +377,9 @@ func (d *Driver) copyFromVolume(ctx context.Context, req *csi.CreateVolumeReques
 	if err := validateCloneMounts(srcVol, dstVol, req.GetVolumeCapabilities()); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := validateCloneSecrets(req.GetSecrets()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
 	if err := ctx.Err(); err != nil {
 		return status.FromContextError(err).Err()
 	}
