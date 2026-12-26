@@ -275,7 +275,7 @@ entries:
     appVersion: latest
     created: "2026-10-24T01:48:28.060375219Z"
     description: SMB CSI Driver for Kubernetes
-    digest: 008ebf1840453b0c503e1f0870ebdab0bc6a6e07ded271d5f1670f4449fce0ae
+    digest: 2f34959cc49175db674d2034cd15e4aa82ea23ff7e2aa144decfcd05c527be43
     name: csi-driver-smb
     urls:
     - https://raw.githubusercontent.com/kubernetes-csi/csi-driver-smb/master/charts/latest/csi-driver-smb-v0.0.0.tgz
