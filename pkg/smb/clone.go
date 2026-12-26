@@ -41,6 +41,11 @@ func validateCloneMounts(src, dst *smbVolume, capabilities []*csi.VolumeCapabili
 			for _, flag := range strings.Split(flags, ",") {
 				key := strings.ToLower(strings.TrimSpace(strings.SplitN(flag, "=", 2)[0]))
 				switch key {
+				case "bind", "rbind", "move", "remount", "shared", "rshared", "slave", "rslave", "private", "rprivate", "unbindable", "runbindable":
+					// A UNC is also a valid local Linux pathname. Mount operations
+					// must not replace the intended CIFS mount with a local mount
+					// or modify an existing mount or its propagation instead.
+					return fmt.Errorf("volume cloning does not support mount operation %s", key)
 				case "noserverino":
 					return fmt.Errorf("volume cloning does not support noserverino: client-generated inode numbers cannot reliably identify aliases")
 				case "prefixpath", "prepath", "unc":
