@@ -26,6 +26,13 @@ instead).
 An empty **source** subdirectory denotes the share root. Destination defaults
 remain the requested volume name, not the share root.
 
+Clone staging uses controller-owned `.csi-clone-mount-<hash>` directories. Ordinary
+controller create/delete mount keys cannot select this top-level namespace or
+the working directory itself; traversal in a request name is rejected even when
+an explicit `subDir` is supplied. These checks happen before mount side effects.
+The reservation does not apply to names inside a remote share or change public
+clone source IDs, which are never used as clone staging paths.
+
 Descriptor-relative traversal additionally checks directory device/inode
 identities against the source ancestor chain and destination root. These checks
 catch aliases on a shared filesystem, but are **not a general remote identity
