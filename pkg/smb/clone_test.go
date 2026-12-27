@@ -77,6 +77,54 @@ func TestValidateCloneMounts(t *testing.T) {
 	}
 }
 
+func TestCloneVolumeMountGroup(t *testing.T) {
+	for _, tt := range []struct {
+		name, group string
+		valid       bool
+	}{
+		{"unset", "", true},
+		{"root", "0", true},
+		{"numeric", "1000", true},
+		{"leading zeros", "01000", true},
+		{"uint32 maximum", "4294967295", true},
+		{"uint32 overflow", "4294967296", false},
+		{"large overflow", "18446744073709551616", false},
+		{"path override", "1000,prefixpath=other", false},
+		{"mount operation", "1000,bind", false},
+		{"group name", "users", false},
+		{"negative", "-1", false},
+		{"positive sign", "+1000", false},
+		{"hexadecimal", "0x3e8", false},
+		{"leading space", " 1000", false},
+		{"trailing space", "1000 ", false},
+		{"newline", "1000\n", false},
+		{"carriage return", "1000\r", false},
+		{"NUL", "1000\x00", false},
+		{"non-ASCII digits", "１０００", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Validate every capability, even when an explicit gid mount flag
+			// would currently prevent NodeStageVolume from using this field.
+			for _, flags := range [][]string{nil, {"gid=2000"}} {
+				for _, capabilityIndex := range []int{0, 1} {
+					req := cloneRequest("//server/share", "dst", flags...)
+					if capabilityIndex == 1 {
+						req.VolumeCapabilities = append(req.VolumeCapabilities, cloneRequest("//server/share", "dst", flags...).VolumeCapabilities[0])
+					}
+					req.VolumeCapabilities[capabilityIndex].GetMount().VolumeMountGroup = tt.group
+					err := validateCloneMounts(&smbVolume{source: "//server/share", subDir: "src"}, &smbVolume{source: "//server/share", subDir: "dst"}, req.VolumeCapabilities)
+					if (err == nil) != tt.valid {
+						t.Fatalf("capability %d, flags %v: valid=%v, error=%v", capabilityIndex, flags, tt.valid, err)
+					}
+					if !tt.valid && runtime.GOOS == "linux" {
+						assertCloneRejectedBeforeMount(t, req)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestCreateCloneRejectsBeforeSideEffects(t *testing.T) {
 	for _, tt := range []struct{ name, subdir, flag, sourceID string }{
 		{"overlap", "src/child", "", "server/share#src#source-id"},
