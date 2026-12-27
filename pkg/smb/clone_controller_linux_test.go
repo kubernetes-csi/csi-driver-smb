@@ -20,12 +20,14 @@ package smb
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -430,6 +432,66 @@ func TestCloneMountSession(t *testing.T) {
 			if _, err := os.Stat(session.work); !os.IsNotExist(err) {
 				t.Fatalf("close left staging directory: %v", err)
 			}
+		})
+	}
+}
+
+// While a clone mount is in flight, ordinary creates/deletes must not reach its
+// private staging targets (or their ancestors), even with different lock keys.
+func TestCloneMountNamespaceConcurrent(t *testing.T) {
+	for _, role := range []string{"source", "destination"} {
+		t.Run(role, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := NewFakeDriver()
+				d.workingMountDir = t.TempDir()
+				m := &cloneLifecycleMounter{
+					FakeMounter: mount.NewFakeMounter(nil), role: role,
+					mountStarted: make(chan struct{}), mountRelease: make(chan struct{}),
+					unmountStarted: make(chan struct{}), unmountRelease: make(chan struct{}),
+				}
+				close(m.unmountRelease)
+				d.mounter = &mount.SafeFormatAndMount{Interface: m}
+				req := cloneRequest("//server/destination", "dst")
+				req.VolumeContentSource.GetVolume().VolumeId = "server/source##original"
+				result := make(chan error, 1)
+				go func() {
+					_, err := d.CreateVolume(context.Background(), req)
+					result <- err
+				}()
+				<-m.mountStarted
+				identity := fmt.Sprintf(".csi-clone-mount-%x", sha256.Sum256([]byte(req.Name)))
+				target := filepath.Join(d.workingMountDir, identity, role)
+				mountCount, actionCount := len(m.targets), len(m.GetLog())
+				for _, name := range []string{identity, identity + "/" + role, "./" + identity + "/" + role, "other/../" + identity + "/" + role, "."} {
+					for _, subdir := range []string{"ordinary", ""} {
+						ordinary := cloneRequest("//server/ordinary", subdir)
+						ordinary.VolumeContentSource = nil
+						ordinary.Name = name
+						if _, err := d.CreateVolume(context.Background(), ordinary); status.Code(err) != codes.InvalidArgument {
+							t.Errorf("create name=%q subdir=%q: want InvalidArgument, got %v", name, subdir, err)
+						}
+					}
+					for _, id := range []string{"server/ordinary#data#" + name, "server/ordinary#" + name} {
+						if _, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: id, Secrets: req.Secrets}); err != nil {
+							t.Errorf("delete invalid ID %q should be idempotent: %v", id, err)
+						}
+					}
+				}
+				if len(m.targets) != mountCount || len(m.GetLog()) != actionCount {
+					t.Errorf("ordinary operations reached clone staging: mounts=%v actions=%v", m.targets, m.GetLog())
+				}
+				if _, err := os.Stat(target); err != nil {
+					t.Errorf("ordinary operation removed active clone target: %v", err)
+				}
+				close(m.mountRelease)
+				if err := <-result; err != nil {
+					t.Errorf("clone after rejected ordinary operations: %v", err)
+				}
+				synctest.Wait()
+				if entries, err := os.ReadDir(d.workingMountDir); err != nil || len(entries) != 0 {
+					t.Errorf("clone cleanup: entries=%v err=%v", entries, err)
+				}
+			})
 		})
 	}
 }

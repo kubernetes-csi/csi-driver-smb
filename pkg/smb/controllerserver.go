@@ -144,6 +144,9 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 		return nil, status.Error(codes.InvalidArgument, "volume id is empty")
 	}
 	smbVol, err := getSmbVolFromID(volumeID)
+	if err == nil {
+		err = validateControllerMountPath(smbVol)
+	}
 	if err != nil {
 		// An invalid ID should be treated as doesn't exist
 		klog.Warningf("failed to get smb volume for volume id %v deletion: %v", volumeID, err)
@@ -448,6 +451,33 @@ func getInternalMountPath(workingMountDir string, vol *smbVolume) string {
 	return filepath.Join(workingMountDir, mountDir)
 }
 
+// validateControllerMountPath reserves the clone staging namespace from ordinary
+// controller mounts, including a mount on the working directory itself. Validate
+// the selected mount key before any filesystem or mount operations. Public clone
+// source IDs are not mount keys: cloneMountSession replaces their staging UUIDs.
+func validateControllerMountPath(vol *smbVolume) error {
+	mountDir := vol.uuid
+	if mountDir == "" {
+		mountDir = vol.subDir
+	}
+	if err := validatePath(mountDir); err != nil {
+		return fmt.Errorf("invalid controller mount path %q: %v", mountDir, err)
+	}
+	// Treat both separators consistently with validatePath, including on Windows.
+	// Ignore leading separators and dots as filepath.Join/Clean would.
+	parts := strings.FieldsFunc(mountDir, func(r rune) bool { return r == '/' || r == '\\' })
+	for _, part := range parts {
+		if part == "." {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(part), cloneMountPrefix) {
+			return fmt.Errorf("controller mount path %q uses reserved clone staging namespace", mountDir)
+		}
+		return nil
+	}
+	return fmt.Errorf("controller mount path %q resolves to the working directory", mountDir)
+}
+
 // Convert VolumeCreate parameters to an smbVolume
 func newSMBVolume(name string, size int64, params map[string]string, defaultOnDeletePolicy string) (*smbVolume, error) {
 	var source, subDir, onDelete string
@@ -499,6 +529,10 @@ func newSMBVolume(name string, size int64, params map[string]string, defaultOnDe
 	}
 	if err := validatePath(vol.subDir); err != nil {
 		return nil, fmt.Errorf("invalid subDir %q: %v", vol.subDir, err)
+	}
+
+	if err := validateControllerMountPath(vol); err != nil {
+		return nil, err
 	}
 
 	vol.onDelete = defaultOnDeletePolicy

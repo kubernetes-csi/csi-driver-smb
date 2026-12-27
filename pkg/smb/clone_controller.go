@@ -29,6 +29,8 @@ import (
 	"k8s.io/klog/v2"
 )
 
+const cloneMountPrefix = ".csi-clone-mount-"
+
 // cloneMountSession owns the controller's private staging identities, volume
 // copies and operation lock. Only the foreground controller accesses mounted
 // and lifecycle.transferred; abandoned mount cleanup waits for close to finish.
@@ -49,7 +51,7 @@ func newCloneMountSession(d *Driver, requestName string, source, destination *sm
 	if err := os.MkdirAll(d.workingMountDir, 0750); err != nil {
 		return nil, status.Errorf(codes.Internal, "prepare clone mount directory: %v", err)
 	}
-	identity := fmt.Sprintf(".csi-clone-mount-%x", sha256.Sum256([]byte(requestName)))
+	identity := fmt.Sprintf("%s%x", cloneMountPrefix, sha256.Sum256([]byte(requestName)))
 	operationKey := identity + "-operation"
 	if !d.volumeLocks.TryAcquire(operationKey) {
 		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, requestName)

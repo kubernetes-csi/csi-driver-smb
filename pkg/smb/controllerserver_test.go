@@ -1444,3 +1444,44 @@ func TestNewSMBVolumeValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestControllerMountNamespace(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		valid bool
+	}{
+		{"pvc-id", true}, {"nested/pvc-id", true},
+		{"nested/.csi-clone-mount-id", true},
+		{".csi-clone-other", true},
+		{".csi-clone-mount-id", false},
+		{".CSI-CLONE-MOUNT-id/source", false},
+		{".csi-clone-mount-id/source", false},
+		{"./.csi-clone-mount-id//destination", false},
+		{"/.csi-clone-mount-id/source", false},
+		{`.csi-clone-mount-id\source`, false},
+		{"ordinary/../.csi-clone-mount-id/source", false},
+		{"../escape", false}, {"", false}, {".", false}, {"./", false}, {"/", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, subdir := range []string{"data", ""} {
+				_, err := newSMBVolume(tt.name, 0, map[string]string{sourceField: "//server/share", subDirField: subdir}, "delete")
+				// CreateVolume rejects an empty request name before newSMBVolume.
+				valid := tt.valid || (tt.name == "" && subdir != "")
+				if (err == nil) != valid {
+					t.Errorf("create name %q subdir %q: valid=%v error=%v", tt.name, subdir, valid, err)
+				}
+			}
+			for _, id := range []string{"server/share#data#" + tt.name, "server/share#" + tt.name} {
+				vol, err := getSmbVolFromID(id)
+				if err == nil {
+					err = validateControllerMountPath(vol)
+				}
+				// An empty UUID selects the nonempty subdirectory as its mount key.
+				valid := tt.valid || (tt.name == "" && id == "server/share#data#")
+				if (err == nil) != valid {
+					t.Errorf("decode %q: valid=%v error=%v", id, valid, err)
+				}
+			}
+		})
+	}
+}
