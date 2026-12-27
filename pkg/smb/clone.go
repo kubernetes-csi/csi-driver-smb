@@ -19,6 +19,7 @@ package smb
 import (
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -37,6 +38,14 @@ type cloneOptions struct {
 // resolved from volume IDs; callers must ensure those do not overlap.
 func validateCloneMounts(src, dst *smbVolume, capabilities []*csi.VolumeCapability) error {
 	for _, capability := range capabilities {
+		// NodeStageVolume serializes this field into gid=<group>. Require a
+		// decimal uint32 so it cannot inject additional mount options after
+		// preflight. Empty means unspecified; do not alter ordinary node mounts.
+		if group := capability.GetMount().GetVolumeMountGroup(); group != "" {
+			if _, err := strconv.ParseUint(group, 10, 32); err != nil {
+				return fmt.Errorf("volume cloning requires a numeric volume mount group in the uint32 range")
+			}
+		}
 		for _, flags := range capability.GetMount().GetMountFlags() {
 			for _, flag := range strings.Split(flags, ",") {
 				key := strings.ToLower(strings.TrimSpace(strings.SplitN(flag, "=", 2)[0]))
