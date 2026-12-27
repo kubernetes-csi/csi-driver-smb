@@ -18,7 +18,6 @@ package smb
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"io/fs"
 	"os"
@@ -383,96 +382,19 @@ func (d *Driver) copyFromVolume(ctx context.Context, req *csi.CreateVolumeReques
 	if err := ctx.Err(); err != nil {
 		return status.FromContextError(err).Err()
 	}
-	// Mount directories must be controller-owned and independent of untrusted
-	// volume IDs. This also handles an empty source subdir (the share root) and
-	// avoids source/destination staging collisions across shares or UUIDs.
-	if err := os.MkdirAll(d.workingMountDir, 0750); err != nil {
-		return status.Errorf(codes.Internal, "prepare clone mount directory: %v", err)
+	session, err := newCloneMountSession(d, req.GetName(), srcVol, dstVol)
+	if err != nil {
+		return err
 	}
-	// Retries (including a changed source) share an operation lock and staging
-	// paths. Never derive local path components or mount IDs from volume IDs.
-	identity := fmt.Sprintf(".csi-clone-mount-%x", sha256.Sum256([]byte(req.GetName())))
-	operationKey := identity + "-operation"
-	if !d.volumeLocks.TryAcquire(operationKey) {
-		return status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, req.GetName())
-	}
-	work := filepath.Join(d.workingMountDir, identity)
-	controllerDone := make(chan struct{})
-	removeWork := func() {
-		// Never recurse: failed unmounts must not delete remote data.
-		if err := os.Remove(work); err != nil && !os.IsNotExist(err) {
-			klog.Warningf("remove clone mount directory: %v", err)
-		}
-	}
-	lifecycle := &cloneMountLifecycle{
-		cleanup: func(target, volumeID string) {
-			// Normal defers must finish before removing the shared work directory.
-			<-controllerDone
-			// Do not call NodeUnstageVolume here: the mount still owns its lock.
-			if err := CleanupSMBMountPoint(d.mounter, target, true, volumeID); err != nil {
-				klog.Warningf("clean up abandoned clone mount %s: %v", target, err)
-				return
-			}
-			if err := deleteKerberosCache(d.krb5CacheDirectory, volumeID); err != nil {
-				klog.Warningf("delete abandoned clone kerberos cache: %v", err)
-			}
-			removeWork()
-		},
-		finished: func() { d.volumeLocks.Release(operationKey) },
-	}
-	defer func() {
-		if !lifecycle.transferred {
-			removeWork()
-			d.volumeLocks.Release(operationKey)
-		}
-		close(controllerDone)
-	}()
-	ctx = context.WithValue(ctx, cloneMountLifecycleKey{}, lifecycle)
-	if err := os.MkdirAll(work, 0750); err != nil {
-		return status.Errorf(codes.Internal, "prepare clone mount directory: %v", err)
-	}
-	source, destination := *srcVol, *dstVol
-	source.uuid = filepath.Join(identity, "source")
-	destination.uuid = filepath.Join(identity, "destination")
-	source.id = identity + "-source"
-	destination.id = identity + "-destination"
-	srcVol, dstVol = &source, &destination
-
-	// A prior cleanup may have failed. Do not reuse a stale mounted share,
-	// especially if this retry changed its source. Fail closed on cleanup errors.
-	for _, vol := range []*smbVolume{srcVol, dstVol} {
-		if err := d.internalUnmount(ctx, vol); err != nil {
-			return status.Errorf(codes.Internal, "clean up previous clone mount: %v", err)
-		}
-	}
-
+	defer session.close(ctx)
 	var volCap *csi.VolumeCapability
 	if len(req.GetVolumeCapabilities()) > 0 {
 		volCap = req.GetVolumeCapabilities()[0]
 	}
-
-	unmount := func(vol *smbVolume) {
-		if err := d.internalUnmount(ctx, vol); err != nil {
-			klog.Warningf("failed to unmount clone smb server: %v", err)
-		}
-	}
-	mountClone := func(vol *smbVolume) error {
-		err := d.internalMount(ctx, vol, volCap, req.GetSecrets())
-		if err != nil && !lifecycle.transferred {
-			// Synchronous failures can leave an empty staging directory (or a
-			// partial mount). Asynchronous failures own their cleanup instead.
-			unmount(vol)
-		}
+	if err := session.mount(ctx, volCap, req.GetSecrets()); err != nil {
 		return err
 	}
-	if err = mountClone(srcVol); err != nil {
-		return status.Errorf(codes.Internal, "failed to mount src smb server: %v", err)
-	}
-	defer unmount(srcVol)
-	if err = mountClone(dstVol); err != nil {
-		return status.Errorf(codes.Internal, "failed to mount dst smb server: %v", err)
-	}
-	defer unmount(dstVol)
+	srcVol, dstVol = &session.source, &session.destination
 
 	srcSubdir := srcVol.subDir
 	if srcSubdir == "" {

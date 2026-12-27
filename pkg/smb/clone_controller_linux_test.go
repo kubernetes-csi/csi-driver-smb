@@ -330,3 +330,106 @@ func TestCreateCloneSupportedCredentials(t *testing.T) {
 		})
 	}
 }
+
+// The session must not mutate public volume identities, and both stale endpoints
+// must be removed before mounting either new share. Successful mounts unwind in
+// reverse order, even when the destination's public UUID matches the source's.
+func TestCloneMountSession(t *testing.T) {
+	for _, failStaleDestination := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stale-destination-fails-%t", failStaleDestination), func(t *testing.T) {
+			d := NewFakeDriver()
+			d.workingMountDir = t.TempDir()
+			ctx := context.Background()
+			source := smbVolume{id: "source-id", source: "//server/source", uuid: "same-id"}
+			destination := smbVolume{id: "destination-id", source: "//server/destination", subDir: "dst", uuid: "same-id"}
+			originalSource, originalDestination := source, destination
+			session, err := newCloneMountSession(d, "../request-name", &source, &destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := false
+			defer func() {
+				if !closed {
+					session.close(ctx)
+				}
+			}()
+			if source != originalSource || destination != originalDestination {
+				t.Fatal("session mutated caller-owned volumes")
+			}
+			if filepath.Dir(session.work) != d.workingMountDir || session.source.id == source.id || session.destination.id == destination.id {
+				t.Fatal("session did not isolate untrusted staging identities")
+			}
+			sourcePath := getInternalMountPath(d.workingMountDir, &session.source)
+			destinationPath := getInternalMountPath(d.workingMountDir, &session.destination)
+			for _, path := range []string{sourcePath, destinationPath} {
+				if err := os.MkdirAll(path, 0750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := mount.NewFakeMounter([]mount.MountPoint{
+				{Device: "//old/source", Path: sourcePath, Type: "cifs"},
+				{Device: "//old/destination", Path: destinationPath, Type: "cifs"},
+			})
+			if failStaleDestination {
+				m.UnmountFunc = func(path string) error {
+					if path == destinationPath {
+						return fmt.Errorf("injected stale destination cleanup failure")
+					}
+					return nil
+				}
+			}
+			d.mounter = &mount.SafeFormatAndMount{Interface: m}
+			req := cloneRequest(destination.source, destination.subDir)
+			err = session.mount(ctx, req.VolumeCapabilities[0], req.Secrets)
+			if failStaleDestination {
+				if status.Code(err) != codes.Internal {
+					t.Fatalf("expected stale cleanup failure, got %v", err)
+				}
+				for _, action := range m.GetLog() {
+					if action.Action == mount.FakeActionMount {
+						t.Fatal("mounted before both stale endpoints were cleaned")
+					}
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if d.volumeLocks.TryAcquire(session.operationKey) {
+					t.Fatal("session released operation lock before close")
+				}
+			}
+			session.close(ctx)
+			closed = true
+			if !d.volumeLocks.TryAcquire(session.operationKey) {
+				t.Fatal("session retained operation lock after close")
+			}
+			d.volumeLocks.Release(session.operationKey)
+			if failStaleDestination {
+				if _, err := os.Stat(destinationPath); err != nil {
+					t.Fatalf("close removed failed stale mount: %v", err)
+				}
+				return
+			}
+			want := []mount.FakeAction{
+				{Action: mount.FakeActionUnmount, Target: sourcePath},
+				{Action: mount.FakeActionUnmount, Target: destinationPath},
+				{Action: mount.FakeActionMount, Target: sourcePath},
+				{Action: mount.FakeActionMount, Target: destinationPath},
+				{Action: mount.FakeActionUnmount, Target: destinationPath},
+				{Action: mount.FakeActionUnmount, Target: sourcePath},
+			}
+			got := m.GetLog()
+			if len(got) != len(want) {
+				t.Fatalf("unexpected mount actions: %+v", got)
+			}
+			for i := range want {
+				if got[i].Action != want[i].Action || got[i].Target != want[i].Target {
+					t.Fatalf("action %d: got %+v, want %+v", i, got[i], want[i])
+				}
+			}
+			if _, err := os.Stat(session.work); !os.IsNotExist(err) {
+				t.Fatalf("close left staging directory: %v", err)
+			}
+		})
+	}
+}
