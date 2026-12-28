@@ -21,8 +21,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -110,39 +110,30 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	}
 	defer d.volumeLocks.Release(name)
 
-	if createSubDir {
-		// Mount smb base share so we can create a subdirectory
+	// A content source owns destination creation. Never MkdirAll a volume
+	// pathname before the descriptor-confined clone has validated its roots.
+	if req.GetVolumeContentSource() != nil {
+		if err := d.copyVolume(ctx, req, smbVol); err != nil {
+			return nil, err
+		}
+		setKeyValueInMap(parameters, subDirField, smbVol.subDir)
+	} else if createSubDir {
 		if err := d.internalMount(ctx, smbVol, volCap, secrets); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to mount smb server: %v", err)
 		}
 		defer func() {
-			if err = d.internalUnmount(ctx, smbVol); err != nil {
+			if err := d.internalUnmount(ctx, smbVol); err != nil {
 				klog.Warningf("failed to unmount smb server: %v", err)
 			}
 		}()
-		// Create subdirectory under base-dir
-		// TODO: revisit permissions
-		internalVolumePath := getInternalVolumePath(d.workingMountDir, smbVol)
-		if err = os.MkdirAll(internalVolumePath, 0777); err != nil {
+		if err := os.MkdirAll(getInternalVolumePath(d.workingMountDir, smbVol), 0777); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to make subdirectory: %v", err)
 		}
-
-		if req.GetVolumeContentSource() != nil {
-			if err := d.copyVolume(ctx, req, smbVol); err != nil {
-				return nil, err
-			}
-		}
-
 		setKeyValueInMap(parameters, subDirField, smbVol.subDir)
 	} else {
 		klog.V(2).Infof("CreateVolume(%s) does not create subdirectory", name)
-
-		if req.GetVolumeContentSource() != nil {
-			if err := d.copyVolume(ctx, req, smbVol); err != nil {
-				return nil, err
-			}
-		}
 	}
+
 	return &csi.CreateVolumeResponse{Volume: d.smbVolToCSI(smbVol, req, parameters)}, nil
 }
 
@@ -153,6 +144,9 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 		return nil, status.Error(codes.InvalidArgument, "volume id is empty")
 	}
 	smbVol, err := getSmbVolFromID(volumeID)
+	if err == nil {
+		err = validateControllerMountPath(smbVol)
+	}
 	if err != nil {
 		// An invalid ID should be treated as doesn't exist
 		klog.Warningf("failed to get smb volume for volume id %v deletion: %v", volumeID, err)
@@ -379,40 +373,45 @@ func (d *Driver) copyFromVolume(ctx context.Context, req *csi.CreateVolumeReques
 	if err != nil {
 		return status.Error(codes.NotFound, err.Error())
 	}
-	// Note that the source path must include trailing '/.', can't use 'filepath.Join()' as it performs path cleaning
-	srcPath := fmt.Sprintf("%v/.", getInternalVolumePath(d.workingMountDir, srcVol))
-	dstPath := getInternalVolumePath(d.workingMountDir, dstVol)
-	klog.V(2).Infof("copy volume from volume %v -> %v", srcPath, dstPath)
-
+	if runtime.GOOS != "linux" {
+		return status.Error(codes.Unimplemented, "confined volume cloning is only supported on Linux")
+	}
+	if err := validateCloneMounts(srcVol, dstVol, req.GetVolumeCapabilities()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validateCloneSecrets(req.GetSecrets()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+	session, err := newCloneMountSession(d, req.GetName(), srcVol, dstVol)
+	if err != nil {
+		return err
+	}
+	defer session.close(ctx)
 	var volCap *csi.VolumeCapability
 	if len(req.GetVolumeCapabilities()) > 0 {
 		volCap = req.GetVolumeCapabilities()[0]
 	}
-
-	secrets := req.GetSecrets()
-	if err = d.internalMount(ctx, srcVol, volCap, secrets); err != nil {
-		return status.Errorf(codes.Internal, "failed to mount src nfs server: %v", err)
+	if err := session.mount(ctx, volCap, req.GetSecrets()); err != nil {
+		return err
 	}
-	defer func() {
-		if err = d.internalUnmount(ctx, srcVol); err != nil {
-			klog.Warningf("failed to unmount nfs server: %v", err)
-		}
-	}()
-	if err = d.internalMount(ctx, dstVol, volCap, secrets); err != nil {
-		return status.Errorf(codes.Internal, "failed to mount dst nfs server: %v", err)
-	}
-	defer func() {
-		if err = d.internalUnmount(ctx, dstVol); err != nil {
-			klog.Warningf("failed to unmount dst nfs server: %v", err)
-		}
-	}()
+	srcVol, dstVol = &session.source, &session.destination
 
-	// recursive 'cp' with '-a' to handle symlinks
-	out, err := exec.Command("cp", "-a", srcPath, dstPath).CombinedOutput()
+	srcSubdir := srcVol.subDir
+	if srcSubdir == "" {
+		srcSubdir = "."
+	}
+	err = cloneVolume(ctx, getInternalMountPath(d.workingMountDir, srcVol), srcSubdir,
+		getInternalMountPath(d.workingMountDir, dstVol), dstVol.subDir, cloneOptions{uid: unsetOwner, gid: unsetOwner})
 	if err != nil {
-		return status.Errorf(codes.Internal, "failed to copy volume %v: %v", err, string(out))
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		return status.Errorf(codes.Internal, "failed to copy volume: %v", err)
 	}
-	klog.V(2).Infof("copied %s -> %s", srcPath, dstPath)
+
 	return nil
 }
 
@@ -450,6 +449,33 @@ func getInternalMountPath(workingMountDir string, vol *smbVolume) string {
 		mountDir = vol.subDir
 	}
 	return filepath.Join(workingMountDir, mountDir)
+}
+
+// validateControllerMountPath reserves the clone staging namespace from ordinary
+// controller mounts, including a mount on the working directory itself. Validate
+// the selected mount key before any filesystem or mount operations. Public clone
+// source IDs are not mount keys: cloneMountSession replaces their staging UUIDs.
+func validateControllerMountPath(vol *smbVolume) error {
+	mountDir := vol.uuid
+	if mountDir == "" {
+		mountDir = vol.subDir
+	}
+	if err := validatePath(mountDir); err != nil {
+		return fmt.Errorf("invalid controller mount path %q: %v", mountDir, err)
+	}
+	// Treat both separators consistently with validatePath, including on Windows.
+	// Ignore leading separators and dots as filepath.Join/Clean would.
+	parts := strings.FieldsFunc(mountDir, func(r rune) bool { return r == '/' || r == '\\' })
+	for _, part := range parts {
+		if part == "." {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(part), cloneMountPrefix) {
+			return fmt.Errorf("controller mount path %q uses reserved clone staging namespace", mountDir)
+		}
+		return nil
+	}
+	return fmt.Errorf("controller mount path %q resolves to the working directory", mountDir)
 }
 
 // Convert VolumeCreate parameters to an smbVolume
@@ -503,6 +529,10 @@ func newSMBVolume(name string, size int64, params map[string]string, defaultOnDe
 	}
 	if err := validatePath(vol.subDir); err != nil {
 		return nil, fmt.Errorf("invalid subDir %q: %v", vol.subDir, err)
+	}
+
+	if err := validateControllerMountPath(vol); err != nil {
+		return nil, err
 	}
 
 	vol.onDelete = defaultOnDeletePolicy
