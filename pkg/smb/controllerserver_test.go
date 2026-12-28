@@ -28,8 +28,11 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-driver-smb/test/utils/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	mount "k8s.io/mount-utils"
+	azcache "sigs.k8s.io/cloud-provider-azure/pkg/cache"
 )
 
 const (
@@ -356,6 +359,51 @@ func TestDeleteVolumeArchive(t *testing.T) {
 			assert.Equal(t, test.expectedArchivedData, string(archivedData))
 		})
 	}
+}
+
+func TestDeleteVolumeArchiveLookupError(t *testing.T) {
+	d := NewFakeDriver()
+	d.workingMountDir = t.TempDir()
+	d.removeArchivedVolumePath = true
+	// Treat the share as already mounted, without requiring CSI Proxy on Windows.
+	d.mounter = &mount.SafeFormatAndMount{Interface: &fakeMounter{}}
+
+	const volumeID = "test-server/baseDir#loop/volume#false_is_likely#archive"
+	mountPath := filepath.Join(d.workingMountDir, "false_is_likely")
+	archivedPath := filepath.Join(mountPath, "archived-loop", "volume")
+	require.NoError(t, os.MkdirAll(archivedPath, 0755))
+	archivedFile := filepath.Join(archivedPath, "data")
+	require.NoError(t, os.WriteFile(archivedFile, []byte("old"), 0600))
+
+	// Looking up a child of a self-referential symlink fails rather than
+	// reporting a missing source, independently of filesystem permissions.
+	if err := os.Symlink("loop", filepath.Join(mountPath, "loop")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		t.Fatalf("create symlink loop: %v", err)
+	}
+	_, err := os.Lstat(filepath.Join(mountPath, "loop", "volume"))
+	require.Error(t, err)
+	require.False(t, os.IsNotExist(err), "lookup error must not be ENOENT")
+
+	resp, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: volumeID,
+		Secrets: map[string]string{
+			usernameField: "test",
+			passwordField: "test",
+		},
+	})
+	assert.Nil(t, resp)
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Contains(t, status.Convert(err).Message(), "failed to check subdirectory")
+
+	archivedData, err := os.ReadFile(archivedFile)
+	require.NoError(t, err)
+	assert.Equal(t, "old", string(archivedData))
+	cache, err := d.volDeletionCache.Get(volumeID, azcache.CacheReadTypeDefault)
+	require.NoError(t, err)
+	assert.Nil(t, cache, "failed deletion must not be cached as successful")
 }
 
 func TestValidateVolumeCapabilities(t *testing.T) {
