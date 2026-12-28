@@ -28,7 +28,6 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-driver-smb/test/utils/testutil"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	mount "k8s.io/mount-utils"
@@ -371,9 +370,13 @@ func TestDeleteVolumeArchiveLookupError(t *testing.T) {
 	const volumeID = "test-server/baseDir#loop/volume#false_is_likely#archive"
 	mountPath := filepath.Join(d.workingMountDir, "false_is_likely")
 	archivedPath := filepath.Join(mountPath, "archived-loop", "volume")
-	require.NoError(t, os.MkdirAll(archivedPath, 0755))
+	if err := os.MkdirAll(archivedPath, 0755); err != nil {
+		t.Fatalf("create archived directory: %v", err)
+	}
 	archivedFile := filepath.Join(archivedPath, "data")
-	require.NoError(t, os.WriteFile(archivedFile, []byte("old"), 0600))
+	if err := os.WriteFile(archivedFile, []byte("old"), 0600); err != nil {
+		t.Fatalf("write archived data: %v", err)
+	}
 
 	// Looking up a child of a self-referential symlink fails rather than
 	// reporting a missing source, independently of filesystem permissions.
@@ -384,8 +387,12 @@ func TestDeleteVolumeArchiveLookupError(t *testing.T) {
 		t.Fatalf("create symlink loop: %v", err)
 	}
 	_, err := os.Lstat(filepath.Join(mountPath, "loop", "volume"))
-	require.Error(t, err)
-	require.False(t, os.IsNotExist(err), "lookup error must not be ENOENT")
+	if err == nil {
+		t.Fatal("expected source lookup to fail")
+	}
+	if os.IsNotExist(err) {
+		t.Fatalf("lookup error must not be ENOENT: %v", err)
+	}
 
 	resp, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
 		VolumeId: volumeID,
@@ -399,10 +406,14 @@ func TestDeleteVolumeArchiveLookupError(t *testing.T) {
 	assert.Contains(t, status.Convert(err).Message(), "failed to check subdirectory")
 
 	archivedData, err := os.ReadFile(archivedFile)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("read archived data: %v", err)
+	}
 	assert.Equal(t, "old", string(archivedData))
 	cache, err := d.volDeletionCache.Get(volumeID, azcache.CacheReadTypeDefault)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("read volume deletion cache: %v", err)
+	}
 	assert.Nil(t, cache, "failed deletion must not be cached as successful")
 }
 
