@@ -182,7 +182,7 @@ func TestCloneRegularProcErrors(t *testing.T) {
 	path := filepath.Join(mount, "source")
 	cloneTestWrite(t, path, "original")
 	pinned, expected := cloneTestPin(t, path)
-	for _, kind := range []string{"missing", "not-directory", "not-procfs", "missing-fd", "wrong-inode"} {
+	for _, kind := range []string{"missing", "not-directory", "not-procfs", "missing-fd", "fdinfo"} {
 		t.Run(kind, func(t *testing.T) {
 			procPath := t.TempDir()
 			var want error
@@ -202,9 +202,10 @@ func TestCloneRegularProcErrors(t *testing.T) {
 			case "missing-fd":
 				procPath = "/proc/self/attr"
 				want = unix.ENOENT
-			case "wrong-inode":
+			case "fdinfo":
 				procPath = "/proc/self/fdinfo"
-				// fdinfo contains regular files, but not the pinned source.
+				// fdinfo cannot reopen the proc directory for the functional probe.
+				want = unix.ENOTDIR
 			}
 			f, _, err := openCloneRegularFromProc(pinned, expected, procPath)
 			if f != nil {
@@ -217,8 +218,8 @@ func TestCloneRegularProcErrors(t *testing.T) {
 			if kind == "not-procfs" && !strings.Contains(err.Error(), "require procfs") {
 				t.Fatalf("missing filesystem validation: %v", err)
 			}
-			if kind == "wrong-inode" && !strings.Contains(err.Error(), "source changed while opening") {
-				t.Fatalf("missing post-open identity validation: %v", err)
+			if kind == "fdinfo" && !strings.Contains(err.Error(), "procfs descriptor lookup unavailable") {
+				t.Fatalf("missing functional procfs validation: %v", err)
 			}
 		})
 	}
@@ -238,5 +239,26 @@ func TestCloneRegularRejectsInvalidIdentity(t *testing.T) {
 	}
 	if _, _, err := openCloneRegular(-1, st); !errors.Is(err, unix.EBADF) {
 		t.Fatalf("invalid fd: %v", err)
+	}
+}
+
+// The retained-fd helper still checks the reopened identity, independently of
+// the proc-directory preflight. fdinfo has numeric regular files, not fd links.
+func TestCloneRegularAtRejectsWrongReopenedIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source")
+	cloneTestWrite(t, path, "original")
+	pinned, st := cloneTestPin(t, path)
+	proc, err := unix.Open("/proc/self/fdinfo", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(proc)
+	f, _, err := openCloneRegularAt(pinned, st, proc)
+	if f != nil {
+		f.Close()
+		t.Fatal("returned a different readable inode")
+	}
+	if err == nil || !strings.Contains(err.Error(), "source changed while opening") {
+		t.Fatalf("missing post-open identity validation: %v", err)
 	}
 }
