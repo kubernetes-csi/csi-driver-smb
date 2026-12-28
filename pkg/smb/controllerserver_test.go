@@ -367,13 +367,7 @@ func TestDeleteVolumeArchiveLookupError(t *testing.T) {
 	// Treat the share as already mounted, without requiring CSI Proxy on Windows.
 	d.mounter = &mount.SafeFormatAndMount{Interface: &fakeMounter{}}
 
-	sourceDir := "loop"
-	if runtime.GOOS == "windows" {
-		// A symlink loop can report ENOENT on Windows. Instead, look up a
-		// child of the reserved NUL device, which is not a directory.
-		// The archive prefix makes archived-NUL an ordinary directory name.
-		sourceDir = "NUL"
-	}
+	sourceDir := "source"
 	volumeID := "test-server/baseDir#" + sourceDir + "/volume#false_is_likely#archive"
 	mountPath := filepath.Join(d.workingMountDir, "false_is_likely")
 	archivedPath := filepath.Join(mountPath, "archived-"+sourceDir, "volume")
@@ -385,31 +379,32 @@ func TestDeleteVolumeArchiveLookupError(t *testing.T) {
 		t.Fatalf("write archived data: %v", err)
 	}
 
-	if runtime.GOOS != "windows" {
-		// On Unix, a self-referential symlink produces ELOOP independently
-		// of filesystem permissions, including when the test runs as root.
-		if err := os.Symlink(sourceDir, filepath.Join(mountPath, sourceDir)); err != nil {
-			t.Fatalf("create symlink loop: %v", err)
-		}
+	sourcePath := filepath.Join(mountPath, sourceDir, "volume")
+	lookupErr := &os.PathError{Op: "lstat", Path: sourcePath, Err: os.ErrPermission}
+	if os.IsNotExist(lookupErr) {
+		t.Fatalf("lookup error must not be ENOENT: %v", lookupErr)
 	}
-	_, err := os.Lstat(filepath.Join(mountPath, sourceDir, "volume"))
-	if err == nil {
-		t.Fatal("expected source lookup to fail")
-	}
-	if os.IsNotExist(err) {
-		t.Fatalf("lookup error must not be ENOENT: %v", err)
+	lookupCalls := 0
+	// Inject a non-ENOENT lookup error: symlink loops and reserved device paths
+	// can report ENOENT on Windows, so neither is a portable fixture.
+	lstat := func(path string) (os.FileInfo, error) {
+		lookupCalls++
+		assert.Equal(t, sourcePath, path)
+		return nil, lookupErr
 	}
 
-	resp, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+	resp, err := d.deleteVolume(context.Background(), &csi.DeleteVolumeRequest{
 		VolumeId: volumeID,
 		Secrets: map[string]string{
 			usernameField: "test",
 			passwordField: "test",
 		},
-	})
+	}, lstat)
+	assert.Equal(t, 1, lookupCalls, "source lookup must be attempted")
 	assert.Nil(t, resp)
 	assert.Equal(t, codes.Internal, status.Code(err))
 	assert.Contains(t, status.Convert(err).Message(), "failed to check subdirectory")
+	assert.Contains(t, status.Convert(err).Message(), lookupErr.Error())
 
 	archivedData, err := os.ReadFile(archivedFile)
 	if err != nil {
