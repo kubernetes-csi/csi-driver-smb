@@ -139,6 +139,11 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 
 // DeleteVolume only supports static provisioning, no delete volume action
 func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+	return d.deleteVolume(ctx, req, os.Lstat)
+}
+
+// deleteVolume accepts the source lookup function so error handling can be tested independently of OS-specific filesystem errors.
+func (d *Driver) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest, lstat func(string) (os.FileInfo, error)) (*csi.DeleteVolumeResponse, error) {
 	volumeID := req.GetVolumeId()
 	if volumeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id is empty")
@@ -208,7 +213,7 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 
 			// DeleteVolume is retried until the PV is removed, so an earlier call may already have archived the
 			// subdirectory. The archived copy is the only one left in that case, it must not be removed as stale.
-			if _, err = os.Lstat(internalVolumePath); err != nil {
+			if _, err = lstat(internalVolumePath); err != nil {
 				if !os.IsNotExist(err) {
 					return nil, status.Errorf(codes.Internal, "failed to check subdirectory %s: %v", internalVolumePath, err)
 				}
