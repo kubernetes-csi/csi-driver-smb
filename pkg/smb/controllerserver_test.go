@@ -367,9 +367,16 @@ func TestDeleteVolumeArchiveLookupError(t *testing.T) {
 	// Treat the share as already mounted, without requiring CSI Proxy on Windows.
 	d.mounter = &mount.SafeFormatAndMount{Interface: &fakeMounter{}}
 
-	const volumeID = "test-server/baseDir#loop/volume#false_is_likely#archive"
+	sourceDir := "loop"
+	if runtime.GOOS == "windows" {
+		// A symlink loop can report ENOENT on Windows. Instead, look up a
+		// child of the reserved NUL device, which is not a directory.
+		// The archive prefix makes archived-NUL an ordinary directory name.
+		sourceDir = "NUL"
+	}
+	volumeID := "test-server/baseDir#" + sourceDir + "/volume#false_is_likely#archive"
 	mountPath := filepath.Join(d.workingMountDir, "false_is_likely")
-	archivedPath := filepath.Join(mountPath, "archived-loop", "volume")
+	archivedPath := filepath.Join(mountPath, "archived-"+sourceDir, "volume")
 	if err := os.MkdirAll(archivedPath, 0755); err != nil {
 		t.Fatalf("create archived directory: %v", err)
 	}
@@ -378,15 +385,14 @@ func TestDeleteVolumeArchiveLookupError(t *testing.T) {
 		t.Fatalf("write archived data: %v", err)
 	}
 
-	// Looking up a child of a self-referential symlink fails rather than
-	// reporting a missing source, independently of filesystem permissions.
-	if err := os.Symlink("loop", filepath.Join(mountPath, "loop")); err != nil {
-		if runtime.GOOS == "windows" {
-			t.Skipf("symlinks are unavailable: %v", err)
+	if runtime.GOOS != "windows" {
+		// On Unix, a self-referential symlink produces ELOOP independently
+		// of filesystem permissions, including when the test runs as root.
+		if err := os.Symlink(sourceDir, filepath.Join(mountPath, sourceDir)); err != nil {
+			t.Fatalf("create symlink loop: %v", err)
 		}
-		t.Fatalf("create symlink loop: %v", err)
 	}
-	_, err := os.Lstat(filepath.Join(mountPath, "loop", "volume"))
+	_, err := os.Lstat(filepath.Join(mountPath, sourceDir, "volume"))
 	if err == nil {
 		t.Fatal("expected source lookup to fail")
 	}
