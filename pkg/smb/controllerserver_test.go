@@ -292,6 +292,72 @@ func TestDeleteVolume(t *testing.T) {
 	}
 }
 
+func TestDeleteVolumeArchive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Skipping test on Windows")
+	}
+
+	// no data means that the directory does not exist
+	tests := []struct {
+		desc                 string
+		volumeData           string
+		archivedData         string
+		expectedArchivedData string
+	}{
+		{
+			desc:                 "subdirectory is archived",
+			volumeData:           "new",
+			expectedArchivedData: "new",
+		},
+		{
+			desc:                 "stale archived copy is replaced",
+			volumeData:           "new",
+			archivedData:         "old",
+			expectedArchivedData: "new",
+		},
+		{
+			desc:                 "archived copy is kept if the subdirectory was already archived",
+			archivedData:         "old",
+			expectedArchivedData: "old",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.desc, func(t *testing.T) {
+			d := NewFakeDriver()
+			d.workingMountDir = t.TempDir()
+			d.removeArchivedVolumePath = true
+			mounter, err := NewFakeMounter()
+			assert.NoError(t, err)
+			d.mounter = mounter
+
+			volumePath := filepath.Join(d.workingMountDir, testCSIVolume, testCSIVolume)
+			archivedPath := filepath.Join(d.workingMountDir, testCSIVolume, "archived-"+testCSIVolume)
+			for path, data := range map[string]string{volumePath: test.volumeData, archivedPath: test.archivedData} {
+				if data != "" {
+					assert.NoError(t, os.MkdirAll(path, 0755))
+					assert.NoError(t, os.WriteFile(filepath.Join(path, "data"), []byte(data), 0600))
+				}
+			}
+
+			resp, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+				VolumeId: "test-server/baseDir#test-csi##archive",
+				Secrets: map[string]string{
+					usernameField: "test",
+					passwordField: "test",
+				},
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, &csi.DeleteVolumeResponse{}, resp)
+
+			assert.NoDirExists(t, volumePath)
+			archivedData, err := os.ReadFile(filepath.Join(archivedPath, "data"))
+			assert.NoError(t, err)
+			assert.Equal(t, test.expectedArchivedData, string(archivedData))
+		})
+	}
+}
+
 func TestValidateVolumeCapabilities(t *testing.T) {
 	d := NewFakeDriver()
 	mountVolCap := []*csi.VolumeCapability{

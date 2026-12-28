@@ -212,6 +212,17 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 		if strings.EqualFold(smbVol.onDelete, archive) {
 			archivedInternalVolumePath := filepath.Join(getInternalMountPath(d.workingMountDir, smbVol), "archived-"+smbVol.subDir)
 
+			// DeleteVolume is retried until the PV is removed, so an earlier call may already have archived the
+			// subdirectory. The archived copy is the only one left in that case, it must not be removed as stale.
+			if _, err = os.Lstat(internalVolumePath); err != nil {
+				if !os.IsNotExist(err) {
+					return nil, status.Errorf(codes.Internal, "failed to check subdirectory %s: %v", internalVolumePath, err)
+				}
+				klog.V(2).Infof("DeleteVolume: subdirectory %s does not exist, nothing to archive", internalVolumePath)
+				d.volDeletionCache.Set(volumeID, "")
+				return &csi.DeleteVolumeResponse{}, nil
+			}
+
 			if strings.Contains(smbVol.subDir, "/") {
 				parentDir := filepath.Dir(archivedInternalVolumePath)
 				klog.V(2).Infof("DeleteVolume: subdirectory(%s) contains '/', make sure the parent directory(%s) exists", smbVol.subDir, parentDir)
