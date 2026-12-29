@@ -30,6 +30,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	mount "k8s.io/mount-utils"
+	azcache "sigs.k8s.io/cloud-provider-azure/pkg/cache"
 )
 
 const (
@@ -290,6 +292,130 @@ func TestDeleteVolume(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeleteVolumeArchive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Skipping test on Windows")
+	}
+
+	// no data means that the directory does not exist
+	tests := []struct {
+		desc                 string
+		volumeData           string
+		archivedData         string
+		expectedArchivedData string
+	}{
+		{
+			desc:                 "subdirectory is archived",
+			volumeData:           "new",
+			expectedArchivedData: "new",
+		},
+		{
+			desc:                 "stale archived copy is replaced",
+			volumeData:           "new",
+			archivedData:         "old",
+			expectedArchivedData: "new",
+		},
+		{
+			desc:                 "archived copy is kept if the subdirectory was already archived",
+			archivedData:         "old",
+			expectedArchivedData: "old",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.desc, func(t *testing.T) {
+			d := NewFakeDriver()
+			d.workingMountDir = t.TempDir()
+			d.removeArchivedVolumePath = true
+			mounter, err := NewFakeMounter()
+			assert.NoError(t, err)
+			d.mounter = mounter
+
+			volumePath := filepath.Join(d.workingMountDir, testCSIVolume, testCSIVolume)
+			archivedPath := filepath.Join(d.workingMountDir, testCSIVolume, "archived-"+testCSIVolume)
+			for path, data := range map[string]string{volumePath: test.volumeData, archivedPath: test.archivedData} {
+				if data != "" {
+					assert.NoError(t, os.MkdirAll(path, 0755))
+					assert.NoError(t, os.WriteFile(filepath.Join(path, "data"), []byte(data), 0600))
+				}
+			}
+
+			resp, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+				VolumeId: "test-server/baseDir#test-csi##archive",
+				Secrets: map[string]string{
+					usernameField: "test",
+					passwordField: "test",
+				},
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, &csi.DeleteVolumeResponse{}, resp)
+
+			assert.NoDirExists(t, volumePath)
+			archivedData, err := os.ReadFile(filepath.Join(archivedPath, "data"))
+			assert.NoError(t, err)
+			assert.Equal(t, test.expectedArchivedData, string(archivedData))
+		})
+	}
+}
+
+func TestDeleteVolumeArchiveLookupError(t *testing.T) {
+	d := NewFakeDriver()
+	d.workingMountDir = t.TempDir()
+	d.removeArchivedVolumePath = true
+	// Treat the share as already mounted, without requiring CSI Proxy on Windows.
+	d.mounter = &mount.SafeFormatAndMount{Interface: &fakeMounter{}}
+
+	sourceDir := "source"
+	volumeID := "test-server/baseDir#" + sourceDir + "/volume#false_is_likely#archive"
+	mountPath := filepath.Join(d.workingMountDir, "false_is_likely")
+	archivedPath := filepath.Join(mountPath, "archived-"+sourceDir, "volume")
+	if err := os.MkdirAll(archivedPath, 0755); err != nil {
+		t.Fatalf("create archived directory: %v", err)
+	}
+	archivedFile := filepath.Join(archivedPath, "data")
+	if err := os.WriteFile(archivedFile, []byte("old"), 0600); err != nil {
+		t.Fatalf("write archived data: %v", err)
+	}
+
+	sourcePath := filepath.Join(mountPath, sourceDir, "volume")
+	lookupErr := &os.PathError{Op: "lstat", Path: sourcePath, Err: os.ErrPermission}
+	if os.IsNotExist(lookupErr) {
+		t.Fatalf("lookup error must not be ENOENT: %v", lookupErr)
+	}
+	lookupCalls := 0
+	// Inject a non-ENOENT lookup error: symlink loops and reserved device paths
+	// can report ENOENT on Windows, so neither is a portable fixture.
+	lstat := func(path string) (os.FileInfo, error) {
+		lookupCalls++
+		assert.Equal(t, sourcePath, path)
+		return nil, lookupErr
+	}
+
+	resp, err := d.deleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: volumeID,
+		Secrets: map[string]string{
+			usernameField: "test",
+			passwordField: "test",
+		},
+	}, lstat)
+	assert.Equal(t, 1, lookupCalls, "source lookup must be attempted")
+	assert.Nil(t, resp)
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Contains(t, status.Convert(err).Message(), "failed to check subdirectory")
+	assert.Contains(t, status.Convert(err).Message(), lookupErr.Error())
+
+	archivedData, err := os.ReadFile(archivedFile)
+	if err != nil {
+		t.Fatalf("read archived data: %v", err)
+	}
+	assert.Equal(t, "old", string(archivedData))
+	cache, err := d.volDeletionCache.Get(volumeID, azcache.CacheReadTypeDefault)
+	if err != nil {
+		t.Fatalf("read volume deletion cache: %v", err)
+	}
+	assert.Nil(t, cache, "failed deletion must not be cached as successful")
 }
 
 func TestValidateVolumeCapabilities(t *testing.T) {
