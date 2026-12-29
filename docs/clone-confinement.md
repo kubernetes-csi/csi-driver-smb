@@ -2,9 +2,11 @@
 
 Volume-to-volume cloning is implemented by the **Linux controller**. Windows
 workers can mount the resulting volumes normally; a Windows or Darwin controller
-does not advertise `CLONE_VOLUME` and rejects clone requests. Reading pinned
-regular files requires a genuine `/proc/self/fd` procfs mount. There is no fallback
-to reopening an untrusted source pathname.
+does not advertise `CLONE_VOLUME` and rejects clone requests. Every clone,
+including empty, directory-only and symlink-only trees, requires a functional
+`/proc/self/fd` procfs directory. It is validated before destination creation or
+metadata changes and held open for all regular-file reopens throughout the copy.
+There is no fallback to reopening an untrusted source pathname.
 
 The clone merges source contents into the destination, including on retry, and
 retains unrelated destination entries. Source and destination roots and all their
