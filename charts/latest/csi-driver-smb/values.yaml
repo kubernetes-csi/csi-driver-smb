@@ -9,7 +9,7 @@ image:
     tag: v6.4.1
     pullPolicy: IfNotPresent
   csiResizer:
-    repository: registry.k8s.io/sig-storage/csi-resizer
+    repository: /csi-resizer
     tag: v2.3.1
     pullPolicy: IfNotPresent
   livenessProbe:
